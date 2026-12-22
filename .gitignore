@@ -1,0 +1,4 @@
+dist/test_core
+dist/*.o
+*.tmp
+*.fotoexif.tmp
