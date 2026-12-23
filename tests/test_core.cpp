@@ -152,7 +152,7 @@ static void test_copy_exif_segment_and_file_roundtrip() {
     assert(r.author == "Autor Original");
 
     // File roundtrip
-    const std::string path = "/tmp/fotoexif_test_sample.jpg";
+    const std::string path = "fotoexif_test_sample.jpg";
     FILE* f = std::fopen(path.c_str(), "wb");
     assert(f != nullptr);
     std::fwrite(merged.data(), 1, merged.size(), f);
