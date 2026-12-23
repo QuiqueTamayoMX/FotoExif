@@ -1914,6 +1914,221 @@ void create_all_controls(AppState* app) {
     update_right_tab_visibility(app);
 }
 
+struct AboutDlgState {
+    HWND hwnd = nullptr;
+    HINSTANCE hInst = nullptr;
+    HICON hIcon = nullptr;
+    bool dark_mode = false;
+    bool closed = false;
+    HFONT fTitle = nullptr;
+    HFONT fSub = nullptr;
+    HFONT fLabel = nullptr;
+    HFONT fDedName = nullptr;
+    HFONT fDedSub = nullptr;
+    HFONT fBody = nullptr;
+};
+
+LRESULT CALLBACK AboutDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<AboutDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            st = reinterpret_cast<AboutDlgState*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            st->hwnd = hwnd;
+            apply_dwm_dark_titlebar(hwnd, st->dark_mode);
+
+            st->fTitle   = CreateFontW(-26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            st->fSub     = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            st->fLabel   = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            st->fDedName = CreateFontW(-21, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
+            st->fDedSub  = CreateFontW(-15, 0, 0, 0, FW_NORMAL, TRUE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
+            st->fBody    = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+
+            HWND btn = CreateWindowExW(0, L"BUTTON", L"Cerrar",
+                                       WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+                                       378, 344, 102, 32, hwnd, reinterpret_cast<HMENU>(IDOK),
+                                       st->hInst, nullptr);
+            SendMessageW(btn, WM_SETFONT, reinterpret_cast<WPARAM>(st->fBody), TRUE);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (st) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                const bool dk = st->dark_mode;
+
+                COLORREF bgCol     = dk ? RGB(28, 28, 32)  : RGB(248, 249, 251);
+                COLORREF cardCol   = dk ? RGB(38, 41, 48)  : RGB(255, 255, 255);
+                COLORREF borderCol = dk ? RGB(64, 70, 82)  : RGB(214, 220, 228);
+                COLORREF accentCol = dk ? RGB(45, 212, 191): RGB(15, 118, 110);
+                COLORREF txtMain   = dk ? RGB(242, 244, 248): RGB(22, 28, 36);
+                COLORREF txtMuted  = dk ? RGB(170, 178, 190): RGB(92, 102, 116);
+
+                HBRUSH bgBr = CreateSolidBrush(bgCol);
+                FillRect(hdc, &rc, bgBr);
+                DeleteObject(bgBr);
+
+                // Top accent bar
+                RECT topBar{0, 0, rc.right, 5};
+                HBRUSH accBr = CreateSolidBrush(accentCol);
+                FillRect(hdc, &topBar, accBr);
+                DeleteObject(accBr);
+
+                // App icon (48x48)
+                if (st->hIcon) {
+                    DrawIconEx(hdc, 24, 24, st->hIcon, 48, 48, 0, nullptr, DI_NORMAL);
+                }
+
+                SetBkMode(hdc, TRANSPARENT);
+                HGDIOBJ oldF = SelectObject(hdc, st->fTitle);
+                SetTextColor(hdc, txtMain);
+                RECT rTitle{86, 22, rc.right - 20, 52};
+                DrawTextW(hdc, L"FotoExif", -1, &rTitle, DT_LEFT | DT_SINGLELINE);
+
+                SelectObject(hdc, st->fSub);
+                SetTextColor(hdc, txtMuted);
+                RECT rSub{86, 52, rc.right - 20, 74};
+                DrawTextW(hdc, L"Edición Especial  ·  Versión 1.2.2  (Windows 10 Nativo x64)", -1, &rSub, DT_LEFT | DT_SINGLELINE);
+
+                // Dedication card
+                RECT card{24, 90, rc.right - 24, 192};
+                HBRUSH cBr = CreateSolidBrush(cardCol);
+                HPEN cPen = CreatePen(PS_SOLID, 1, borderCol);
+                HGDIOBJ oldBr = SelectObject(hdc, cBr);
+                HGDIOBJ oldPen = SelectObject(hdc, cPen);
+                RoundRect(hdc, card.left, card.top, card.right, card.bottom, 8, 8);
+                SelectObject(hdc, oldBr);
+                SelectObject(hdc, oldPen);
+                DeleteObject(cBr);
+                DeleteObject(cPen);
+
+                // Left teal stripe on dedication card
+                RECT stripe{card.left, card.top + 10, card.left + 4, card.bottom - 10};
+                HBRUSH stBr = CreateSolidBrush(accentCol);
+                FillRect(hdc, &stripe, stBr);
+                DeleteObject(stBr);
+
+                SelectObject(hdc, st->fLabel);
+                SetTextColor(hdc, accentCol);
+                RECT rLbl{card.left + 18, card.top + 14, card.right - 16, card.top + 32};
+                DrawTextW(hdc, L"FABRICACIÓN ESPECIAL PARA", -1, &rLbl, DT_CENTER | DT_SINGLELINE);
+
+                SelectObject(hdc, st->fDedName);
+                SetTextColor(hdc, txtMain);
+                RECT rName{card.left + 14, card.top + 36, card.right - 14, card.top + 68};
+                DrawTextW(hdc, L"Enrique López-Tamayo Biosca", -1, &rName, DT_CENTER | DT_SINGLELINE);
+
+                SelectObject(hdc, st->fDedSub);
+                SetTextColor(hdc, txtMuted);
+                RECT rDedSub{card.left + 14, card.top + 68, card.right - 14, card.bottom - 10};
+                DrawTextW(hdc, L"Catedrales e Iglesias", -1, &rDedSub, DT_CENTER | DT_SINGLELINE);
+
+                // Professional description
+                SelectObject(hdc, st->fBody);
+                SetTextColor(hdc, txtMain);
+                RECT rDesc{24, 206, rc.right - 24, 260};
+                DrawTextW(hdc,
+                          L"Explorador fotográfico nativo de alto rendimiento y editor de metadatos EXIF "
+                          L"sin pérdida de calidad, diseñado para la catalogación, preservación y edición "
+                          L"de fotografía arquitectónica e histórica en equipos Windows 10.",
+                          -1, &rDesc, DT_LEFT | DT_WORDBREAK);
+
+                // Quick shortcuts footer
+                SetTextColor(hdc, txtMuted);
+                RECT rKeys{24, 268, rc.right - 24, 336};
+                DrawTextW(hdc,
+                          L"Atajos rápidos:\n"
+                          L"  •  Flechas Izq / Der : Foto anterior / siguiente       •  Ctrl + S : Guardar EXIF\n"
+                          L"  •  Ctrl + A : Seleccionar todas (edición en lote)      •  F5 : Actualizar carpeta\n"
+                          L"  •  Rueda del ratón / Doble clic : Acercar, alejar o ajustar vista previa",
+                          -1, &rKeys, DT_LEFT | DT_WORDBREAK);
+
+                SelectObject(hdc, oldF);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+                if (st) st->closed = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE || wp == VK_RETURN) {
+                if (st) st->closed = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            if (st) st->closed = true;
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (st) {
+                if (st->fTitle)   DeleteObject(st->fTitle);
+                if (st->fSub)     DeleteObject(st->fSub);
+                if (st->fLabel)   DeleteObject(st->fLabel);
+                if (st->fDedName) DeleteObject(st->fDedName);
+                if (st->fDedSub)  DeleteObject(st->fDedSub);
+                if (st->fBody)    DeleteObject(st->fBody);
+                st->closed = true;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void show_about_dialog(AppState* app) {
+    static bool registered = false;
+    const wchar_t* cls = L"FotoExifAboutDlg";
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AboutDlgProc;
+        wc.hInstance = app->hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = cls;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    AboutDlgState st;
+    st.hInst = app->hInst;
+    st.dark_mode = app->settings.dark_mode;
+    st.hIcon = static_cast<HICON>(LoadImageW(
+        app->hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+
+    RECT pr{};
+    GetWindowRect(app->hwnd, &pr);
+    int w = 516, h = 426;
+    int x = pr.left + (pr.right - pr.left - w) / 2;
+    int y = pr.top + (pr.bottom - pr.top - h) / 2;
+
+    EnableWindow(app->hwnd, FALSE);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, cls, L"Acerca de FotoExif",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, w, h, app->hwnd, nullptr, app->hInst, &st);
+
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (st.hIcon) DestroyIcon(st.hIcon);
+    EnableWindow(app->hwnd, TRUE);
+    SetForegroundWindow(app->hwnd);
+}
+
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     AppState* app = g_app;
     switch (msg) {
@@ -2286,16 +2501,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 case IDM_ABOUT:
-                    MessageBoxW(hwnd,
-                        L"FotoExif v1.0\n\n"
-                        L"Explorador de fotografías y editor EXIF nativo ultra ligero para Windows 10.\n\n"
-                        L"Atajos rápidos:\n"
-                        L"• Flechas \u2190 / \u2192 : Foto anterior / siguiente\n"
-                        L"• Ctrl + S : Guardar cambios EXIF sin pérdida\n"
-                        L"• Ctrl + A : Seleccionar todas las fotos (modo lote)\n"
-                        L"• F5 : Actualizar carpeta\n"
-                        L"• Rueda del ratón / Doble clic : Zoom",
-                        L"Acerca de FotoExif", MB_ICONINFORMATION | MB_OK);
+                    show_about_dialog(app);
                     return 0;
                 case IDC_BTN_ROT_LEFT:
                     if (app->base_preview) {
