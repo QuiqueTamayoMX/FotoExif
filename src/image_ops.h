@@ -116,6 +116,12 @@ bool apply_watermark_to_file(const std::string& src_path_utf8,
                              int jpeg_quality,
                              std::string& error_msg);
 
+// Creates a centered, EXIF-oriented, framed thumbnail HBITMAP (size x size) for ListView large icons.
+// Caller owns the returned HBITMAP (DeleteObject after adding to ImageList).
+HBITMAP create_thumbnail_hbitmap(const std::string& path_utf8, int size, bool dark_mode);
+HBITMAP create_folder_thumbnail_hbitmap(int size, bool dark_mode);
+HBITMAP create_placeholder_thumbnail_hbitmap(int size, bool dark_mode);
+
 #endif // _WIN32
 
 } // namespace fotoexif

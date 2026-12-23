@@ -98,3 +98,4 @@
 #define IDM_WATERMARK       3004
 #define IDM_ABOUT           3005
 #define IDM_RAM_MANAGER     3006
+#define IDM_VIEW_DETAILS    3007

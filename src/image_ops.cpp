@@ -697,6 +697,123 @@ bool apply_watermark_to_file(const std::string& src_path_utf8,
     return write_all_bytes_atomic_win(dst_path_utf8, encoded, error_msg);
 }
 
+HBITMAP create_thumbnail_hbitmap(const std::string& path_utf8, int size, bool dark_mode) {
+    if (size < 32) size = 96;
+    int ow = 0, oh = 0;
+    Gdiplus::Bitmap* src = load_bitmap_for_preview(path_utf8, size * 2, ow, oh);
+    if (!src) return nullptr;
+
+    Gdiplus::Bitmap tile(size, size, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(&tile);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+        Gdiplus::Color bg = dark_mode ? Gdiplus::Color(255, 30, 30, 34) : Gdiplus::Color(255, 255, 255, 255);
+        g.Clear(bg);
+
+        double sw = static_cast<double>(src->GetWidth());
+        double sh = static_cast<double>(src->GetHeight());
+        double pad = 4.0;
+        double max_d = size - pad * 2.0;
+        double scale = std::min(max_d / std::max(1.0, sw), max_d / std::max(1.0, sh));
+        double dw = std::max(1.0, sw * scale);
+        double dh = std::max(1.0, sh * scale);
+        double dx = (size - dw) * 0.5;
+        double dy = (size - dh) * 0.5;
+
+        g.DrawImage(src,
+                    static_cast<Gdiplus::REAL>(dx),
+                    static_cast<Gdiplus::REAL>(dy),
+                    static_cast<Gdiplus::REAL>(dw),
+                    static_cast<Gdiplus::REAL>(dh));
+
+        Gdiplus::Pen borderPen(dark_mode ? Gdiplus::Color(255, 72, 72, 78) : Gdiplus::Color(255, 200, 200, 205), 1.0f);
+        g.DrawRectangle(&borderPen,
+                        static_cast<Gdiplus::REAL>(dx),
+                        static_cast<Gdiplus::REAL>(dy),
+                        static_cast<Gdiplus::REAL>(dw - 1.0),
+                        static_cast<Gdiplus::REAL>(dh - 1.0));
+    }
+    delete src;
+
+    HBITMAP hbm = nullptr;
+    Gdiplus::Color bg = dark_mode ? Gdiplus::Color(255, 30, 30, 34) : Gdiplus::Color(255, 255, 255, 255);
+    tile.GetHBITMAP(bg, &hbm);
+    return hbm;
+}
+
+HBITMAP create_folder_thumbnail_hbitmap(int size, bool dark_mode) {
+    if (size < 32) size = 96;
+    Gdiplus::Bitmap tile(size, size, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(&tile);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Color bg = dark_mode ? Gdiplus::Color(255, 30, 30, 34) : Gdiplus::Color(255, 255, 255, 255);
+        g.Clear(bg);
+
+        float s = static_cast<float>(size);
+        float mx = s * 0.12f;
+        float my = s * 0.22f;
+        float fw = s * 0.76f;
+        float fh = s * 0.58f;
+
+        // Back tab
+        Gdiplus::SolidBrush backBr(Gdiplus::Color(255, 224, 168, 46));
+        g.FillRectangle(&backBr, mx, my, fw * 0.42f, fh * 0.24f);
+        g.FillRectangle(&backBr, mx, my + fh * 0.14f, fw, fh * 0.86f);
+
+        // Front flap
+        Gdiplus::SolidBrush frontBr(Gdiplus::Color(255, 245, 198, 72));
+        g.FillRectangle(&frontBr, mx, my + fh * 0.24f, fw, fh * 0.76f);
+
+        Gdiplus::Pen pen(Gdiplus::Color(255, 190, 138, 30), 1.5f);
+        g.DrawRectangle(&pen, mx, my + fh * 0.24f, fw, fh * 0.76f);
+    }
+
+    HBITMAP hbm = nullptr;
+    Gdiplus::Color bg = dark_mode ? Gdiplus::Color(255, 30, 30, 34) : Gdiplus::Color(255, 255, 255, 255);
+    tile.GetHBITMAP(bg, &hbm);
+    return hbm;
+}
+
+HBITMAP create_placeholder_thumbnail_hbitmap(int size, bool dark_mode) {
+    if (size < 32) size = 96;
+    Gdiplus::Bitmap tile(size, size, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(&tile);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Color bg = dark_mode ? Gdiplus::Color(255, 30, 30, 34) : Gdiplus::Color(255, 255, 255, 255);
+        g.Clear(bg);
+
+        float s = static_cast<float>(size);
+        float m = s * 0.10f;
+        float w = s - m * 2.0f;
+        float h = s - m * 2.0f;
+
+        Gdiplus::SolidBrush cardBr(dark_mode ? Gdiplus::Color(255, 48, 48, 54) : Gdiplus::Color(255, 236, 238, 242));
+        g.FillRectangle(&cardBr, m, m, w, h);
+
+        Gdiplus::Pen borderPen(dark_mode ? Gdiplus::Color(255, 80, 80, 88) : Gdiplus::Color(255, 196, 200, 208), 1.0f);
+        g.DrawRectangle(&borderPen, m, m, w, h);
+
+        // Simple mountain + sun glyph
+        Gdiplus::SolidBrush glyphBr(dark_mode ? Gdiplus::Color(255, 95, 100, 112) : Gdiplus::Color(255, 175, 182, 194));
+        Gdiplus::PointF mtn[3] = {
+            {m + w * 0.16f, m + h * 0.78f},
+            {m + w * 0.45f, m + h * 0.40f},
+            {m + w * 0.74f, m + h * 0.78f}
+        };
+        g.FillPolygon(&glyphBr, mtn, 3);
+        g.FillEllipse(&glyphBr, m + w * 0.62f, m + h * 0.22f, w * 0.16f, h * 0.16f);
+    }
+
+    HBITMAP hbm = nullptr;
+    Gdiplus::Color bg = dark_mode ? Gdiplus::Color(255, 30, 30, 34) : Gdiplus::Color(255, 255, 255, 255);
+    tile.GetHBITMAP(bg, &hbm);
+    return hbm;
+}
+
 #endif // _WIN32
 
 } // namespace fotoexif

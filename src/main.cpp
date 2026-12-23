@@ -139,7 +139,12 @@ struct FileItem {
     uint64_t file_size = 0;
     std::string modified_str;
     ExifData exif;
+    int thumb_idx = 1;       // 0=folder, 1=placeholder, >=2 loaded photo thumbnail
+    bool thumb_loaded = false;
 };
+
+constexpr int THUMB_SIZE = 112;
+constexpr UINT_PTR TIMER_THUMBS = 101;
 
 struct AppState {
     HINSTANCE hInst = nullptr;
@@ -162,8 +167,17 @@ struct AppState {
     HWND hBtnRam = nullptr;
     HWND hBtnMenu = nullptr;
 
-    // Left pane
+    // Left pane (Large Thumbnails by default; optional Details toggle)
     HWND hList = nullptr;
+    HIMAGELIST hThumbList = nullptr;
+    bool details_view = false;
+
+    // Resizable 3-pane splitters
+    double left_ratio = 0.31;
+    double right_ratio = 0.28;
+    RECT split1_rc{};
+    RECT split2_rc{};
+    int active_splitter = 0; // 0=none, 1=left|center, 2=center|right
 
     // Center pane
     HWND hBtnRotL = nullptr;
@@ -534,8 +548,94 @@ void populate_exif_panel(AppState* app) {
     app->updating_ui = false;
 }
 
+void reset_thumbnail_imagelist(AppState* app) {
+    if (!app || !app->hList) return;
+    KillTimer(app->hwnd, TIMER_THUMBS);
+
+    HIMAGELIST old = app->hThumbList;
+    app->hThumbList = ImageList_Create(THUMB_SIZE, THUMB_SIZE, ILC_COLOR32, 32, 32);
+    if (app->hThumbList) {
+        HBITMAP hFolder = create_folder_thumbnail_hbitmap(THUMB_SIZE, app->settings.dark_mode);
+        if (hFolder) { ImageList_Add(app->hThumbList, hFolder, nullptr); DeleteObject(hFolder); }
+        HBITMAP hPlace = create_placeholder_thumbnail_hbitmap(THUMB_SIZE, app->settings.dark_mode);
+        if (hPlace) { ImageList_Add(app->hThumbList, hPlace, nullptr); DeleteObject(hPlace); }
+    }
+    ListView_SetImageList(app->hList, app->hThumbList, LVSIL_NORMAL);
+    if (old) ImageList_Destroy(old);
+
+    for (auto& it : app->all_items) {
+        it.thumb_idx = it.is_dir ? 0 : 1;
+        it.thumb_loaded = it.is_dir;
+    }
+}
+
+void pump_thumbnails_step(AppState* app) {
+    if (!app || !app->hThumbList || !app->hList || app->details_view) {
+        if (app && app->hwnd) KillTimer(app->hwnd, TIMER_THUMBS);
+        return;
+    }
+
+    const int n = static_cast<int>(app->visible_indices.size());
+    if (n == 0) {
+        KillTimer(app->hwnd, TIMER_THUMBS);
+        return;
+    }
+
+    // Prioritize items currently visible in the ListView viewport
+    int top = std::max(0, ListView_GetTopIndex(app->hList));
+    int loaded_this_tick = 0;
+    constexpr int MAX_PER_TICK = 3;
+
+    auto try_load_row = [&](int row) {
+        if (loaded_this_tick >= MAX_PER_TICK) return;
+        int idx = app->visible_indices[row];
+        FileItem& item = app->all_items[idx];
+        if (item.is_dir || item.thumb_loaded) return;
+
+        item.thumb_loaded = true;
+        HBITMAP hbm = create_thumbnail_hbitmap(item.full_path, THUMB_SIZE, app->settings.dark_mode);
+        if (hbm) {
+            int img_idx = ImageList_Add(app->hThumbList, hbm, nullptr);
+            DeleteObject(hbm);
+            if (img_idx >= 0) {
+                item.thumb_idx = img_idx;
+                LVITEMW lvi{};
+                lvi.mask = LVIF_IMAGE;
+                lvi.iItem = row;
+                lvi.iImage = img_idx;
+                ListView_SetItem(app->hList, &lvi);
+            }
+        }
+        ++loaded_this_tick;
+    };
+
+    for (int r = top; r < n && loaded_this_tick < MAX_PER_TICK; ++r) try_load_row(r);
+    for (int r = 0; r < top && loaded_this_tick < MAX_PER_TICK; ++r) try_load_row(r);
+
+    if (loaded_this_tick == 0) {
+        KillTimer(app->hwnd, TIMER_THUMBS);
+    }
+}
+
+void apply_listview_mode(AppState* app) {
+    if (!app || !app->hList) return;
+    LONG_PTR style = GetWindowLongPtrW(app->hList, GWL_STYLE);
+    style &= ~LVS_TYPEMASK;
+    style |= app->details_view ? LVS_REPORT : LVS_ICON;
+    SetWindowLongPtrW(app->hList, GWL_STYLE, style);
+    if (!app->details_view) {
+        ListView_SetIconSpacing(app->hList, THUMB_SIZE + 26, THUMB_SIZE + 44);
+        SetTimer(app->hwnd, TIMER_THUMBS, 25, nullptr);
+    } else {
+        KillTimer(app->hwnd, TIMER_THUMBS);
+    }
+    InvalidateRect(app->hList, nullptr, TRUE);
+}
+
 void refresh_listview_row(AppState* app, int lv_row, const FileItem& item) {
-    std::wstring wname = item.is_dir ? (L"[Carpeta] " + utf8_to_w(item.name)) : utf8_to_w(item.name);
+    std::wstring wname = (item.is_dir && app->details_view)
+        ? (L"[Carpeta] " + utf8_to_w(item.name))
+        : utf8_to_w(item.name);
     std::wstring wauthor = item.is_dir ? L"" : utf8_to_w(item.exif.author);
     std::wstring wdate = item.is_dir ? utf8_to_w(item.modified_str)
                                      : utf8_to_w(item.exif.date_taken.empty() ? item.modified_str : item.exif.date_taken);
@@ -590,18 +690,25 @@ void populate_listview(AppState* app) {
 
     for (int row = 0; row < static_cast<int>(app->visible_indices.size()); ++row) {
         const FileItem& item = app->all_items[app->visible_indices[row]];
-        std::wstring wname = item.is_dir ? (L"[Carpeta] " + utf8_to_w(item.name)) : utf8_to_w(item.name);
+        std::wstring wname = (item.is_dir && app->details_view)
+            ? (L"[Carpeta] " + utf8_to_w(item.name))
+            : utf8_to_w(item.name);
         LVITEMW lvi{};
-        lvi.mask = LVIF_TEXT | LVIF_PARAM;
+        lvi.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE;
         lvi.iItem = row;
         lvi.pszText = const_cast<LPWSTR>(wname.c_str());
         lvi.lParam = app->visible_indices[row];
+        lvi.iImage = item.thumb_idx;
         ListView_InsertItem(app->hList, &lvi);
         refresh_listview_row(app, row, item);
     }
 
     SendMessageW(app->hList, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(app->hList, nullptr, TRUE);
+
+    if (!app->details_view && app->hwnd) {
+        SetTimer(app->hwnd, TIMER_THUMBS, 25, nullptr);
+    }
 }
 
 void sync_selection_from_listview(AppState* app) {
@@ -703,6 +810,7 @@ void load_directory(AppState* app, const std::string& dir_utf8, bool push_histor
         FindClose(hFind);
     }
 
+    reset_thumbnail_imagelist(app);
     populate_listview(app);
 
     int target_row = -1;
@@ -932,6 +1040,8 @@ void show_options_menu(AppState* app) {
                 IDM_THEME_DARK, L"Modo oscuro");
     AppendMenuW(hMenu, MF_STRING | (app->settings.large_font ? MF_CHECKED : 0),
                 IDM_LARGE_FONT, L"Letra grande");
+    AppendMenuW(hMenu, MF_STRING | (app->details_view ? MF_CHECKED : 0),
+                IDM_VIEW_DETAILS, L"Vista en lista Detalles (en lugar de miniaturas)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_WATERMARK, L"Marca de agua en bloque...");
     AppendMenuW(hMenu, MF_STRING, IDM_RAM_MANAGER, L"Liberar RAM y cerrar apps pesadas...");
@@ -1358,66 +1468,122 @@ LRESULT CALLBACK BeforeAfterBtnProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(g_app->orig_ba_proc, hwnd, msg, wp, lp);
 }
 
+static void place_ctrl(HWND h, int x, int y, int w, int ht) {
+    if (!h) return;
+    SetWindowPos(h, nullptr, x, y, std::max(1, w), std::max(1, ht),
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+}
+
 void layout_controls(AppState* app, int W, int H) {
     if (W < 400 || H < 300) return;
 
     const bool big = app->settings.large_font;
     const int pad = 8;
+    const int split_w = 8;
     const int top_h = big ? 34 : 30;
     const int status_h = 24;
     SendMessageW(app->hStatus, WM_SIZE, 0, 0);
 
-    // Top navigation bar (minimalist)
+    // Top navigation bar (minimalist, strictly non-overlapping)
     int x = pad;
-    MoveWindow(app->hBtnBack, x, pad, 34, top_h, TRUE); x += 38;
-    MoveWindow(app->hBtnUp, x, pad, 34, top_h, TRUE); x += 38;
-    int browse_w = big ? 124 : 108;
-    MoveWindow(app->hBtnBrowse, x, pad, browse_w, top_h, TRUE); x += browse_w + 6;
+    place_ctrl(app->hBtnBack, x, pad, 34, top_h); x += 38;
+    place_ctrl(app->hBtnUp, x, pad, 34, top_h); x += 38;
+    int browse_w = big ? 114 : 98;
+    place_ctrl(app->hBtnBrowse, x, pad, browse_w, top_h); x += browse_w + 6;
 
-    int menu_w = big ? 104 : 90;
-    int ram_w = big ? 84 : 74;
-    int filter_w = 170;
-    int path_w = std::max(120, W - x - filter_w - ram_w - menu_w - pad * 4);
-    MoveWindow(app->hEditPath, x, pad + 2, path_w, top_h - 4, TRUE);
-    MoveWindow(app->hEditFilter, x + path_w + pad, pad + 2, filter_w, top_h - 4, TRUE);
-    MoveWindow(app->hBtnRam, W - pad - menu_w - pad - ram_w, pad, ram_w, top_h, TRUE);
-    MoveWindow(app->hBtnMenu, W - pad - menu_w, pad, menu_w, top_h, TRUE);
+    int menu_w = big ? 104 : 88;
+    int ram_w = big ? 110 : 94;
+    int filter_w = (W >= 1050) ? 175 : 135;
+    int right_edge = W - pad;
+    place_ctrl(app->hBtnMenu, right_edge - menu_w, pad, menu_w, top_h);
+    right_edge -= (menu_w + 6);
+    place_ctrl(app->hBtnRam, right_edge - ram_w, pad, ram_w, top_h);
+    right_edge -= (ram_w + 6);
+    place_ctrl(app->hEditFilter, right_edge - filter_w, pad + 2, filter_w, top_h - 4);
+    right_edge -= (filter_w + 6);
 
-    // 3-pane body
+    int path_w = std::max(100, right_edge - x);
+    place_ctrl(app->hEditPath, x, pad + 2, path_w, top_h - 4);
+
+    // Resizable 3-pane body with 2 draggable splitters
     int body_y = pad + top_h + pad;
     int body_h = std::max(240, H - body_y - status_h - pad);
 
-    int right_w = std::clamp(W * 28 / 100, big ? 330 : 300, 410);
-    int left_w  = std::clamp(W * 31 / 100, 250, 480);
-    int center_w = std::max(240, W - left_w - right_w - pad * 4);
+    int avail_w = std::max(600, W - pad * 2 - split_w * 2);
+    int min_left = 180;
+    int min_center = 260;
+    int min_right = big ? 310 : 280;
+
+    int left_w = static_cast<int>(std::round(avail_w * app->left_ratio));
+    int right_w = static_cast<int>(std::round(avail_w * app->right_ratio));
+    left_w = std::clamp(left_w, min_left, std::max(min_left, avail_w - min_center - min_right));
+    right_w = std::clamp(right_w, min_right, std::max(min_right, avail_w - left_w - min_center));
+    int center_w = std::max(min_center, avail_w - left_w - right_w);
 
     int left_x = pad;
-    int center_x = left_x + left_w + pad;
-    int right_x = center_x + center_w + pad;
+    app->split1_rc = {left_x + left_w, body_y, left_x + left_w + split_w, body_y + body_h};
+    int center_x = app->split1_rc.right;
+    app->split2_rc = {center_x + center_w, body_y, center_x + center_w + split_w, body_y + body_h};
+    int right_x = app->split2_rc.right;
 
-    // Left pane: Explorer Details ListView
-    MoveWindow(app->hList, left_x, body_y, left_w, body_h, TRUE);
+    // Left pane: Large Thumbnails / Details ListView
+    place_ctrl(app->hList, left_x, body_y, left_w, body_h);
+    if (!app->details_view) {
+        ListView_Arrange(app->hList, LVA_DEFAULT);
+    }
 
-    // Center pane: minimal preview toolbar + giant preview canvas
-    const int ptool_h = big ? 30 : 28;
-    int cx = center_x;
-    MoveWindow(app->hBtnRotL, cx, body_y, 44, ptool_h, TRUE); cx += 46;
-    MoveWindow(app->hBtnRotR, cx, body_y, 44, ptool_h, TRUE); cx += 46;
-    MoveWindow(app->hBtnFlipH, cx, body_y, 34, ptool_h, TRUE); cx += 36;
-    MoveWindow(app->hBtnFlipV, cx, body_y, 34, ptool_h, TRUE); cx += 40;
-    MoveWindow(app->hBtnZoomOut, cx, body_y, 28, ptool_h, TRUE); cx += 30;
-    MoveWindow(app->hBtnZoomFit, cx, body_y, 62, ptool_h, TRUE); cx += 64;
-    MoveWindow(app->hBtnZoomIn, cx, body_y, 28, ptool_h, TRUE); cx += 30;
-    MoveWindow(app->hBtnZoom100, cx, body_y, 48, ptool_h, TRUE); cx += 54;
-    int wm_w = std::max(100, center_x + center_w - cx);
-    MoveWindow(app->hBtnWatermark, cx, body_y, wm_w, ptool_h, TRUE);
+    // Center pane: responsive 1-row or 2-row toolbar (NEVER clips or overlaps!)
+    const int ptool_h = big ? 32 : 28;
+    const int gap = 4;
+    int toolbar_total_h = ptool_h;
 
-    int prev_y = body_y + ptool_h + 6;
-    int prev_h = std::max(160, body_h - ptool_h - 6);
-    MoveWindow(app->hPreview, center_x, prev_y, center_w, prev_h, TRUE);
+    if (center_w >= 560) {
+        // Spacious 1-row layout using proportional widths summing exactly to center_w
+        int weights[9] = {70, 70, 68, 68, 30, 62, 30, 48, 110};
+        int sum_w = 0;
+        for (int wv : weights) sum_w += wv;
+        int usable = center_w - gap * 8;
+        HWND btns[9] = {
+            app->hBtnRotL, app->hBtnRotR, app->hBtnFlipH, app->hBtnFlipV,
+            app->hBtnZoomOut, app->hBtnZoomFit, app->hBtnZoomIn, app->hBtnZoom100,
+            app->hBtnWatermark
+        };
+        int cx = center_x;
+        for (int i = 0; i < 9; ++i) {
+            int bw = (i == 8) ? (center_x + center_w - cx) : std::max(24, usable * weights[i] / sum_w);
+            place_ctrl(btns[i], cx, body_y, bw, ptool_h);
+            cx += bw + gap;
+        }
+    } else {
+        // Clean 2-row layout when center pane is narrower
+        toolbar_total_h = ptool_h * 2 + gap;
+        // Row 1: Rotar -90, Rotar +90, Voltear H, Voltear V
+        int r1_w = (center_w - gap * 3) / 4;
+        place_ctrl(app->hBtnRotL,  center_x,                  body_y, r1_w, ptool_h);
+        place_ctrl(app->hBtnRotR,  center_x + (r1_w + gap),   body_y, r1_w, ptool_h);
+        place_ctrl(app->hBtnFlipH, center_x + (r1_w + gap)*2, body_y, r1_w, ptool_h);
+        place_ctrl(app->hBtnFlipV, center_x + (r1_w + gap)*3, body_y, center_w - (r1_w + gap)*3, ptool_h);
+
+        // Row 2: -, Ajustar, +, 100%, Marca de agua
+        int r2y = body_y + ptool_h + gap;
+        int w2[5] = {32, 66, 32, 50, 118};
+        int s2 = 32 + 66 + 32 + 50 + 118;
+        int u2 = center_w - gap * 4;
+        HWND b2[5] = {app->hBtnZoomOut, app->hBtnZoomFit, app->hBtnZoomIn, app->hBtnZoom100, app->hBtnWatermark};
+        int cx = center_x;
+        for (int i = 0; i < 5; ++i) {
+            int bw = (i == 4) ? (center_x + center_w - cx) : std::max(24, u2 * w2[i] / s2);
+            place_ctrl(b2[i], cx, r2y, bw, ptool_h);
+            cx += bw + gap;
+        }
+    }
+
+    int prev_y = body_y + toolbar_total_h + 6;
+    int prev_h = std::max(140, body_h - toolbar_total_h - 6);
+    place_ctrl(app->hPreview, center_x, prev_y, center_w, prev_h);
 
     // Right pane: Tab control + inner content area
-    MoveWindow(app->hTabRight, right_x, body_y, right_w, body_h, TRUE);
+    place_ctrl(app->hTabRight, right_x, body_y, right_w, body_h);
     RECT tabRc{right_x, body_y, right_x + right_w, body_y + body_h};
     TabCtrl_AdjustRect(app->hTabRight, FALSE, &tabRc);
 
@@ -1571,23 +1737,24 @@ void create_all_controls(AppState* app) {
         return c;
     };
 
-    // Top bar
-    app->hBtnBack    = mk(0, L"BUTTON", L"\u2190", BS_PUSHBUTTON, IDC_BTN_BACK);
-    app->hBtnUp      = mk(0, L"BUTTON", L"\u2191", BS_PUSHBUTTON, IDC_BTN_UP);
+    // Top bar (100% crisp Segoe UI labels, zero missing Unicode glyphs)
+    app->hBtnBack    = mk(0, L"BUTTON", L"<", BS_PUSHBUTTON, IDC_BTN_BACK);
+    app->hBtnUp      = mk(0, L"BUTTON", L"^", BS_PUSHBUTTON, IDC_BTN_UP);
     app->hBtnBrowse  = mk(0, L"BUTTON", L"Carpeta...", BS_PUSHBUTTON, IDC_BTN_BROWSE);
     app->hEditPath   = mk(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_AUTOHSCROLL, IDC_EDIT_PATH);
     app->hEditFilter = mk(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_AUTOHSCROLL, IDC_EDIT_FILTER);
-    app->hBtnRam     = mk(0, L"BUTTON", L"\u26A1 RAM", BS_PUSHBUTTON, IDC_BTN_RAM);
-    app->hBtnMenu    = mk(0, L"BUTTON", L"\u2699 Opciones", BS_PUSHBUTTON, IDC_BTN_MENU);
+    app->hBtnRam     = mk(0, L"BUTTON", L"Liberar RAM", BS_PUSHBUTTON, IDC_BTN_RAM);
+    app->hBtnMenu    = mk(0, L"BUTTON", L"Opciones", BS_PUSHBUTTON, IDC_BTN_MENU);
     SendMessageW(app->hEditFilter, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Filtrar nombre o autor..."));
 
     app->orig_path_proc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(app->hEditPath, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PathEditProc)));
 
-    // Left pane: Explorer Details ListView
+    // Left pane: Large Thumbnail Icons by default (toggleable to Details in Opciones)
     app->hList = mk(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                    LVS_REPORT | LVS_SHOWSELALWAYS, IDC_LIST_FILES);
-    ListView_SetExtendedListViewStyle(app->hList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+                    LVS_ICON | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS, IDC_LIST_FILES);
+    ListView_SetExtendedListViewStyle(app->hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetIconSpacing(app->hList, THUMB_SIZE + 26, THUMB_SIZE + 44);
 
     struct ColDef { const wchar_t* title; int width; int fmt; };
     const ColDef cols[] = {
@@ -1606,16 +1773,16 @@ void create_all_controls(AppState* app) {
         ListView_InsertColumn(app->hList, i, &lvc);
     }
 
-    // Center pane: Preview toolbar
-    app->hBtnRotL      = mk(0, L"BUTTON", L"\u27F2", BS_PUSHBUTTON, IDC_BTN_ROT_LEFT);
-    app->hBtnRotR      = mk(0, L"BUTTON", L"\u27F3", BS_PUSHBUTTON, IDC_BTN_ROT_RIGHT);
-    app->hBtnFlipH     = mk(0, L"BUTTON", L"\u21C4", BS_PUSHBUTTON, IDC_BTN_FLIP_H);
-    app->hBtnFlipV     = mk(0, L"BUTTON", L"\u21C5", BS_PUSHBUTTON, IDC_BTN_FLIP_V);
+    // Center pane: Preview toolbar (100% crisp Segoe UI labels, zero clipping)
+    app->hBtnRotL      = mk(0, L"BUTTON", L"Rotar -90", BS_PUSHBUTTON, IDC_BTN_ROT_LEFT);
+    app->hBtnRotR      = mk(0, L"BUTTON", L"Rotar +90", BS_PUSHBUTTON, IDC_BTN_ROT_RIGHT);
+    app->hBtnFlipH     = mk(0, L"BUTTON", L"Voltear H", BS_PUSHBUTTON, IDC_BTN_FLIP_H);
+    app->hBtnFlipV     = mk(0, L"BUTTON", L"Voltear V", BS_PUSHBUTTON, IDC_BTN_FLIP_V);
     app->hBtnZoomOut   = mk(0, L"BUTTON", L"-", BS_PUSHBUTTON, IDC_BTN_ZOOM_OUT);
     app->hBtnZoomFit   = mk(0, L"BUTTON", L"Ajustar", BS_PUSHBUTTON, IDC_BTN_ZOOM_FIT);
     app->hBtnZoomIn    = mk(0, L"BUTTON", L"+", BS_PUSHBUTTON, IDC_BTN_ZOOM_IN);
     app->hBtnZoom100   = mk(0, L"BUTTON", L"100%", BS_PUSHBUTTON, IDC_BTN_ZOOM_100);
-    app->hBtnWatermark = mk(0, L"BUTTON", L"Marca de agua...", BS_PUSHBUTTON, IDC_BTN_WATERMARK);
+    app->hBtnWatermark = mk(0, L"BUTTON", L"Marca de agua", BS_PUSHBUTTON, IDC_BTN_WATERMARK);
 
     WNDCLASSEXW pwc{};
     pwc.cbSize = sizeof(pwc);
@@ -1785,8 +1952,100 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_SIZE: {
-            if (app) layout_controls(app, LOWORD(lp), HIWORD(lp));
+            if (app) {
+                layout_controls(app, LOWORD(lp), HIWORD(lp));
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            }
             return 0;
+        }
+        case WM_TIMER: {
+            if (app && wp == TIMER_THUMBS) {
+                pump_thumbnails_step(app);
+                return 0;
+            }
+            break;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (app) {
+                COLORREF dotCol = app->settings.dark_mode ? RGB(105, 105, 115) : RGB(155, 155, 165);
+                HBRUSH dotBr = CreateSolidBrush(dotCol);
+                auto draw_grip = [&](const RECT& sr) {
+                    int mx = (sr.left + sr.right) / 2;
+                    int my = (sr.top + sr.bottom) / 2;
+                    for (int dy = -16; dy <= 16; dy += 8) {
+                        RECT d{mx - 1, my + dy - 1, mx + 2, my + dy + 2};
+                        FillRect(hdc, &d, dotBr);
+                    }
+                };
+                draw_grip(app->split1_rc);
+                draw_grip(app->split2_rc);
+                DeleteObject(dotBr);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (app && LOWORD(lp) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (PtInRect(&app->split1_rc, pt) || PtInRect(&app->split2_rc, pt) || app->active_splitter != 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN: {
+            if (app) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (PtInRect(&app->split1_rc, pt)) {
+                    app->active_splitter = 1;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+                if (PtInRect(&app->split2_rc, pt)) {
+                    app->active_splitter = 2;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            if (app && app->active_splitter != 0) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                int W = rc.right - rc.left;
+                int H = rc.bottom - rc.top;
+                int x = GET_X_LPARAM(lp);
+                const int pad = 8;
+                const int split_w = 8;
+                int avail_w = std::max(600, W - pad * 2 - split_w * 2);
+
+                if (app->active_splitter == 1) {
+                    double new_left = static_cast<double>(x - pad) / avail_w;
+                    app->left_ratio = std::clamp(new_left, 0.14, 0.55);
+                } else if (app->active_splitter == 2) {
+                    double new_right = static_cast<double>((W - pad) - x) / avail_w;
+                    app->right_ratio = std::clamp(new_right, 0.18, 0.48);
+                }
+                layout_controls(app, W, H);
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+                return 0;
+            }
+            break;
+        }
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED: {
+            if (app && app->active_splitter != 0) {
+                app->active_splitter = 0;
+                ReleaseCapture();
+                return 0;
+            }
+            break;
         }
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
@@ -1961,11 +2220,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->settings.dark_mode = !app->settings.dark_mode;
                     save_settings(app->settings);
                     rebuild_fonts_and_theme(app);
+                    if (!app->all_items.empty()) {
+                        reset_thumbnail_imagelist(app);
+                        populate_listview(app);
+                    }
                     return 0;
                 case IDM_LARGE_FONT:
                     app->settings.large_font = !app->settings.large_font;
                     save_settings(app->settings);
                     rebuild_fonts_and_theme(app);
+                    return 0;
+                case IDM_VIEW_DETAILS:
+                    app->details_view = !app->details_view;
+                    apply_listview_mode(app);
+                    populate_listview(app);
                     return 0;
                 case IDM_WATERMARK:
                 case IDC_BTN_WATERMARK:
@@ -2109,9 +2377,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY: {
             if (app) {
+                KillTimer(hwnd, TIMER_THUMBS);
                 save_settings(app->settings);
                 app->disp_preview.reset();
                 app->base_preview.reset();
+                if (app->hThumbList) { ImageList_Destroy(app->hThumbList); app->hThumbList = nullptr; }
                 if (app->hFont) DeleteObject(app->hFont);
                 if (app->hFontBold) DeleteObject(app->hFontBold);
                 if (app->hFontSmall) DeleteObject(app->hFontSmall);
