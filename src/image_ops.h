@@ -8,8 +8,14 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <objidl.h>
+#include <algorithm>
+using std::min;
+using std::max;
 #include <gdiplus.h>
 #endif
 

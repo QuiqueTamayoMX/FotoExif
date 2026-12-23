@@ -4,7 +4,7 @@ CXX_HOST := g++
 
 CXXFLAGS_COMMON := -std=c++17 -O2 -Wall -Wextra -Isrc
 CXXFLAGS_WIN := $(CXXFLAGS_COMMON) -DUNICODE -D_UNICODE -mwindows
-LDFLAGS_WIN := -static -static-libgcc -static-libstdc++ -lgdiplus -lcomctl32 -lcomdlg32 -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lpsapi
+LDFLAGS_WIN := -static -static-libgcc -static-libstdc++ -lgdiplus -lcomctl32 -lcomdlg32 -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32
 
 OUT_DIR := dist
 EXE := $(OUT_DIR)/FotoExif.exe
