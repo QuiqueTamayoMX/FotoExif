@@ -2207,7 +2207,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         SetCursor(LoadCursorW(nullptr, IDC_WAIT));
                         RamTrimResult res = trim_inactive_ram();
                         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                        set_status(app, format_ram_trim_message(res) + "  (Opciones \u2192 Cerrar apps pesadas)");
+                        std::string status_msg = format_ram_trim_message(res);
+                        set_status(app, status_msg);
+
+                        int64_t gained = static_cast<int64_t>(res.avail_after_mb) - static_cast<int64_t>(res.avail_before_mb);
+                        int free_pct = (res.total_mb > 0)
+                            ? static_cast<int>(res.avail_after_mb * 100 / res.total_mb)
+                            : 0;
+                        std::ostringstream oss;
+                        oss << "Memoria optimizada correctamente.\n\n"
+                            << "• RAM disponible antes: " << res.avail_before_mb << " MB\n"
+                            << "• RAM disponible ahora: " << res.avail_after_mb << " MB";
+                        if (gained > 0) oss << "  (+" << gained << " MB)";
+                        oss << "\n• Memoria total del equipo: " << res.total_mb << " MB (" << free_pct << "% libre)\n\n"
+                            << "¿Deseas ver las ventanas abiertas para cerrar otros programas y liberar más memoria?";
+
+                        int ans = MessageBoxW(hwnd, utf8_to_w(oss.str()).c_str(),
+                                              L"FotoExif — Liberar RAM",
+                                              MB_ICONINFORMATION | MB_YESNO | MB_DEFBUTTON2);
+                        if (ans == IDYES) {
+                            std::string summary;
+                            show_ram_manager_dialog(hwnd, app->hInst, app->hFont, app->settings.dark_mode, summary);
+                            if (!summary.empty()) set_status(app, summary);
+                        }
                     }
                     return 0;
                 }
